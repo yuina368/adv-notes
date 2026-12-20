@@ -50,7 +50,16 @@ import androidx.compose.material.icons.filled.HorizontalRule
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.foundation.focusable
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.shape.CircleShape
@@ -357,6 +366,14 @@ fun EditorScreen(notebookId: String, onBack: () -> Unit, onSettings: () -> Unit,
         onDispose { lifecycle.removeObserver(obs) }
     }
 
+    // Hardware keyboard (tablet keyboard cover, DeX): shortcuts live on the editor root.
+    // Focus is (re)claimed whenever no text box is being edited and no tools panel is
+    // open, so typing in a text field or AI chat is never intercepted.
+    val editorFocus = remember { FocusRequester() }
+    LaunchedEffect(textEdit == null, panel.visible) {
+        if (textEdit == null && !panel.visible) runCatching { editorFocus.requestFocus() }
+    }
+
     val nb = ui.notebook
     val page = nb?.pages?.getOrNull(ui.pageIndex)
     val nav = settings.pageNav
@@ -368,6 +385,32 @@ fun EditorScreen(notebookId: String, onBack: () -> Unit, onSettings: () -> Unit,
     }
 
     Scaffold(
+        modifier = Modifier
+            .focusRequester(editorFocus)
+            .focusable()
+            .onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                if (textEdit != null || showRename || showPaper || showNav || menu) return@onPreviewKeyEvent false
+                val action = editorShortcut(
+                    key = event.key,
+                    ctrlOrMeta = event.isCtrlPressed || event.isMetaPressed,
+                    shift = event.isShiftPressed,
+                    hasSelection = selInfo != null,
+                    allowToolKeys = !panel.visible,
+                ) ?: return@onPreviewKeyEvent false
+                when (action) {
+                    EditorShortcut.Undo -> vm.undo()
+                    EditorShortcut.Redo -> vm.redo()
+                    EditorShortcut.PreviousPage -> vm.goTo(ui.pageIndex - step)
+                    EditorShortcut.NextPage -> vm.goTo(ui.pageIndex + step)
+                    EditorShortcut.DeleteSelection -> canvas?.deleteSelection()
+                    EditorShortcut.ClearSelection -> canvas?.clearSelection()
+                    EditorShortcut.FitPage -> canvas?.fitPage()
+                    EditorShortcut.AddPage -> vm.addPage()
+                    is EditorShortcut.UseTool -> vm.setTool(vm.tool.value.copy(tool = action.tool))
+                }
+                true
+            },
         topBar = {
             if (!barHidden) TopAppBar(
                 navigationIcon = { IconButton(onClick = leave) { Icon(Icons.AutoMirrored.Filled.ArrowBack, tr("Back")) } },

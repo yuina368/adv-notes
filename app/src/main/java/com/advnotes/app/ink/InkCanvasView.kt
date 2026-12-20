@@ -10,6 +10,7 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import com.advnotes.app.data.FingerMode
@@ -686,6 +687,8 @@ class InkCanvasView(context: Context) : View(context) {
 
     private fun isStylus(tt: Int) = tt == MotionEvent.TOOL_TYPE_STYLUS || tt == MotionEvent.TOOL_TYPE_ERASER
 
+    private fun isMouse(tt: Int) = tt == MotionEvent.TOOL_TYPE_MOUSE
+
     private fun fingersNavigate(): Boolean = when (prefs.fingerMode) {
         FingerMode.NAVIGATE -> true
         FingerMode.DRAW -> false
@@ -697,13 +700,48 @@ class InkCanvasView(context: Context) : View(context) {
         android.view.PointerIcon.getSystemIcon(context, android.view.PointerIcon.TYPE_NULL)
 
     override fun onHoverEvent(e: MotionEvent): Boolean {
-        if (!isStylus(e.getToolType(0))) return super.onHoverEvent(e)
+        val tt = e.getToolType(0)
+        if (!isStylus(tt) && !isMouse(tt)) return super.onHoverEvent(e)
         when (e.actionMasked) {
-            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> { hoverX = e.x; hoverY = e.y; markStylus() }
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                hoverX = e.x; hoverY = e.y
+                // Only a real pen switches fingers to navigation; a mouse must not.
+                if (isStylus(tt)) markStylus()
+            }
             else -> { hoverX = -1f; hoverY = -1f }
         }
         invalidate()
         return true
+    }
+
+    /**
+     * Mouse wheel: plain wheel pans the page, Ctrl+wheel zooms around the pointer
+     * (the DeX / trackpad convention). Without this the wheel did nothing at all.
+     */
+    override fun onGenericMotionEvent(e: MotionEvent): Boolean {
+        if (e.actionMasked == MotionEvent.ACTION_SCROLL && isMouse(e.getToolType(0))) {
+            val v = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
+            val h = e.getAxisValue(MotionEvent.AXIS_HSCROLL)
+            if (e.metaState and KeyEvent.META_CTRL_ON != 0) {
+                if (v != 0f) {
+                    val px = toPageX(e.x); val py = toPageY(e.y)
+                    scale = (scale * Math.exp(-v * 0.12).toFloat()).coerceIn(0.25f, 8f)
+                    tx = e.x - px * scale
+                    ty = e.y - py * scale
+                }
+            } else {
+                val step = 56f * density
+                ty += v * step
+                tx -= h * step
+            }
+            clampViewport()
+            layerDirty = true
+            notifySelection()
+            listener?.onViewport()
+            invalidate()
+            return true
+        }
+        return super.onGenericMotionEvent(e)
     }
 
     private fun markStylus() {
@@ -757,6 +795,11 @@ class InkCanvasView(context: Context) : View(context) {
                 if (isStylus(tt)) {
                     markStylus()
                     beginInput(e, 0, finger = false)
+                } else if (isMouse(tt)) {
+                    // A mouse always draws (whatever the finger mode), the middle button
+                    // pans, and the right button is a temporary eraser (see beginInput).
+                    if (e.buttonState and MotionEvent.BUTTON_TERTIARY != 0) beginNavigate(e, -1)
+                    else beginInput(e, 0, finger = false)
                 } else if (fingersNavigate()) {
                     beginNavigate(e, -1)
                 } else {
@@ -905,6 +948,7 @@ class InkCanvasView(context: Context) : View(context) {
         val buttonHeld = !finger && (btn and (MotionEvent.BUTTON_STYLUS_PRIMARY or MotionEvent.BUTTON_SECONDARY)) != 0
         effTool = when {
             tt == MotionEvent.TOOL_TYPE_ERASER -> Tool.ERASER
+            isMouse(tt) && btn and MotionEvent.BUTTON_SECONDARY != 0 -> Tool.ERASER
             buttonHeld && prefs.penButton == PenButtonAction.ERASER -> Tool.ERASER
             buttonHeld && prefs.penButton == PenButtonAction.LASSO -> Tool.LASSO
             else -> tool.tool
