@@ -1424,6 +1424,40 @@ class InkCanvasView(context: Context) : View(context) {
         return bmp
     }
 
+    /** Bounds of everything written/placed on the page, or null when the page is empty. */
+    fun contentBoundsPage(): RectF? {
+        val b = RectF()
+        var first = true
+        val tmp = RectF()
+        fun union(r: RectF) { if (first) { b.set(r); first = false } else b.union(r) }
+        for (s in page.strokes) { Geometry.bounds(s, tmp); union(tmp) }
+        for (t in page.texts) { tmp.set(t.x, t.y, t.x + t.width, t.y + renderer.textHeight(t)); union(tmp) }
+        for (im in page.images) { tmp.set(im.x, im.y, im.x + im.w, im.y + im.h); union(tmp) }
+        return if (first) null else b
+    }
+
+    /**
+     * Renders everything on the page onto a plain background, for the AI solver when the user
+     * hasn't lasso-selected anything: write a question, tap "Solve with AI", done.
+     */
+    fun contentBitmap(maxSide: Int = 1600): Bitmap? {
+        val bounds = contentBoundsPage() ?: return null
+        val b = RectF(bounds).apply { inset(-24f, -24f) }
+        val s = min(maxSide / max(b.width(), b.height()), 4f)
+        val bmp = Bitmap.createBitmap(
+            (b.width() * s).roundToInt().coerceAtLeast(1),
+            (b.height() * s).roundToInt().coerceAtLeast(1),
+            Bitmap.Config.ARGB_8888,
+        )
+        val c = Canvas(bmp)
+        c.drawColor(paperColor.argb)
+        c.scale(s, s)
+        c.translate(-b.left, -b.top)
+        val bg = page.background?.let { Backgrounds.renderNow(notebookId, it) }
+        renderer.drawPage(c, page, paperStyle, paperColor, drawPaper = false, background = bg, images = nowImages)
+        return bmp
+    }
+
     /** The part of the page currently on screen, in page units. */
     fun visiblePageRect(): RectF = RectF(
         toPageX(0f).coerceIn(0f, PAGE_WIDTH), toPageY(0f).coerceIn(0f, page.height),

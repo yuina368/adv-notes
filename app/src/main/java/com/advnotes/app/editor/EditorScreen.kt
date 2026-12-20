@@ -470,6 +470,18 @@ fun EditorScreen(notebookId: String, onBack: () -> Unit, onSettings: () -> Unit,
                 canUndo = ui.canUndo, canRedo = ui.canRedo, onUndo = vm::undo, onRedo = vm::redo,
                 onImage = { imageLauncher.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                 onRecord = { audioSheet = true },
+                // One tap from writing to an answer: the selection if there is one, otherwise
+                // everything on the page. No lasso step required to discover the solver.
+                onSolvePage = if (!settings.aiEnabled) null else fun() {
+                    val v = canvas ?: return
+                    val bmp = v.selectionBitmap() ?: v.contentBitmap()
+                    if (bmp == null) {
+                        Toast.makeText(ctx, tr("Write a question on the page first, then tap Solve with AI."), Toast.LENGTH_LONG).show()
+                    } else {
+                        aiBounds = v.selectionBoundsPage() ?: v.contentBoundsPage()
+                        aiImage = bmp
+                    }
+                },
             )
         }
         val panelGrip: @Composable () -> Unit = {
@@ -917,6 +929,7 @@ private fun ToolBar(
     onRedo: () -> Unit,
     onImage: () -> Unit,
     onRecord: () -> Unit,
+    onSolvePage: (() -> Unit)? = null,
 ) {
     val vertical = dock == Dock.LEFT || dock == Dock.RIGHT
     // "tool" = options popped out from the selected tool's icon, "tune" = from the options button
@@ -941,6 +954,17 @@ private fun ToolBar(
         T(Icons.Default.TextFields, tr("Text"), Tool.TEXT)
         IconButton(onClick = onImage) { Icon(Icons.Default.AddPhotoAlternate, tr("Insert image")) }
         IconButton(onClick = onRecord) { Icon(Icons.Default.Mic, tr("Record class audio")) }
+        if (onSolvePage != null) {
+            // Labelled, not just an icon: this is the main AI entry point and has to be findable
+            // without knowing about lasso-selecting first.
+            androidx.compose.material3.FilledTonalButton(
+                onClick = onSolvePage,
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Icon(Icons.Default.AutoAwesome, null, Modifier.size(18.dp))
+                if (!vertical) { Spacer(Modifier.width(6.dp)); Text(tr("Solve with AI")) }
+            }
+        }
         if (vertical) HorizontalDivider(Modifier.width(32.dp).padding(vertical = 6.dp))
         else VerticalDivider(Modifier.height(32.dp).padding(horizontal = 6.dp))
         when (tool.tool) {
@@ -1262,6 +1286,9 @@ private fun AiSheet(
     var extra by remember { mutableStateOf("") }
     val clipboard = LocalClipboardManager.current
     val provider = settings.provider
+    // Opening the sheet is the request: start reading the handwriting immediately instead of
+    // making the user pick a subject/mode and tap Solve first. Those stay below as re-ask options.
+    LaunchedEffect(image) { vm.solve(image, mode, extra, subject) }
     val modelLabel = when (provider) {
         ProviderType.LOCAL -> settings.localModel ?: "no model selected"
         else -> app.settings.model(provider).ifBlank { "no model set" }
@@ -1292,26 +1319,7 @@ private fun AiSheet(
                     Modifier.fillMaxWidth().heightIn(max = 160.dp).padding(8.dp),
                 )
             }
-            Text(tr("Subject"), style = MaterialTheme.typography.labelLarge)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                com.advnotes.app.ai.Subject.entries.forEach { sub -> FilterChip(sub == subject, { subject = sub }, label = { Text(sub.label) }) }
-            }
-            Text(tr("What to do"), style = MaterialTheme.typography.labelLarge)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SolveMode.entries.forEach { m -> FilterChip(m == mode, { mode = m }, label = { Text(m.label) }) }
-            }
-            OutlinedTextField(
-                extra, { extra = it }, modifier = Modifier.fillMaxWidth(),
-                label = { Text(tr("Extra instructions (optional)")) },
-                placeholder = { Text(tr("e.g. solve for x, use radians, answer in kJ/mol")) },
-            )
             val running = ai is AiState.Running
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { vm.solve(image, mode, extra, subject) }, enabled = !running) {
-                    Text(if (ai is AiState.Done || ai is AiState.Error) tr("Ask again") else tr("Solve"))
-                }
-                if (running) OutlinedButton(onClick = vm::cancelAi) { Text(tr("Stop")) }
-            }
             val steps by vm.aiSteps.collectAsState()
             if (ai !is AiState.Idle) com.advnotes.app.ui.ToolStepsView(steps, settings.developerMode)
             when (val s = ai) {
@@ -1321,12 +1329,13 @@ private fun AiSheet(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                             Spacer(Modifier.width(10.dp))
-                            Text(tr("Thinking…"))
+                            Text(tr("Reading your handwriting…"))
                         }
                     } else {
                         LinearProgressIndicator(Modifier.fillMaxWidth())
                         AnswerText(s.text)
                     }
+                    OutlinedButton(onClick = vm::cancelAi) { Text(tr("Stop")) }
                 }
                 is AiState.Done -> {
                     var edited by remember(s.text) { mutableStateOf(s.text) }
@@ -1340,6 +1349,24 @@ private fun AiSheet(
                     }
                 }
                 is AiState.Error -> Text(s.message, color = MaterialTheme.colorScheme.error)
+            }
+            HorizontalDivider()
+            Text(tr("Ask differently"), style = MaterialTheme.typography.labelLarge)
+            Text(tr("Subject"), style = MaterialTheme.typography.labelLarge)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                com.advnotes.app.ai.Subject.entries.forEach { sub -> FilterChip(sub == subject, { subject = sub }, label = { Text(sub.label) }) }
+            }
+            Text(tr("What to do"), style = MaterialTheme.typography.labelLarge)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SolveMode.entries.forEach { m -> FilterChip(m == mode, { mode = m }, label = { Text(m.label) }) }
+            }
+            OutlinedTextField(
+                extra, { extra = it }, modifier = Modifier.fillMaxWidth(),
+                label = { Text(tr("Extra instructions (optional)")) },
+                placeholder = { Text(tr("e.g. solve for x, use radians, answer in kJ/mol")) },
+            )
+            Button(onClick = { vm.solve(image, mode, extra, subject) }, enabled = !running) {
+                Text(tr("Ask again"))
             }
             Spacer(Modifier.height(16.dp))
         }
