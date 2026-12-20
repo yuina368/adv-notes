@@ -75,7 +75,67 @@ object PracticeTestTool : NotebookTool {
         val questions: List<Q>,
         val results: List<Result>? = null,
         val summary: String = "",
+        // Added later; defaults keep tests saved by older versions readable.
+        val createdAt: Long = 0,
+        val notebookTitle: String = "",
+        val topic: String = "",
     )
+
+    /**
+     * The AI's JSON is not trusted as-is: questions without an answer key cannot be
+     * marked, points are clamped to the promised 1-5, unknown kinds fall back to
+     * short-answer, and duplicates are dropped.
+     */
+    internal fun normalizeQuestions(qs: List<Q>): List<Q> {
+        val seen = HashSet<String>()
+        return qs.filter { it.q.isNotBlank() && it.answer.isNotBlank() }
+            .filter { seen.add(it.q.trim().lowercase()) }
+            .map {
+                it.copy(
+                    points = it.points.coerceIn(1, 5),
+                    kind = if (it.kind in setOf("short", "choice", "problem")) it.kind else "short",
+                )
+            }
+    }
+
+    /**
+     * Marking results are rebuilt against the questions themselves: the maximum is the
+     * question's own points (not whatever the AI claims), awarded points are clamped to
+     * 0..max, duplicate/out-of-range entries are dropped, and a question the AI forgot
+     * counts as 0 instead of shrinking the denominator and inflating the score.
+     */
+    internal fun normalizeResults(questions: List<Q>, results: List<Result>): List<Result> {
+        val byNumber = HashMap<Int, Result>()
+        for (r in results) {
+            if (r.n in 1..questions.size && r.n !in byNumber) byNumber[r.n] = r
+        }
+        return questions.mapIndexed { i, q ->
+            val r = byNumber[i + 1]
+            val awarded = r?.points?.takeIf { it.isFinite() } ?: 0.0
+            Result(
+                n = i + 1,
+                points = awarded.coerceIn(0.0, q.points.toDouble()),
+                max = q.points.toDouble(),
+                feedback = r?.feedback.orEmpty(),
+            )
+        }
+    }
+
+    /** Questions that did not get full marks, for a retry test. Empty when unmarked. */
+    internal fun missedQuestions(test: Test): List<Q> {
+        val results = test.results ?: return emptyList()
+        val byNumber = results.associateBy { it.n }
+        return test.questions.filterIndexed { i, q ->
+            val r = byNumber[i + 1]
+            r == null || r.points < q.points
+        }
+    }
+
+    /** Newest first, capped; re-marking the same test replaces its entry instead of duplicating it. */
+    internal fun addToHistory(history: List<Test>, test: Test, cap: Int = 20): List<Test> {
+        val rest = if (test.createdAt != 0L) history.filter { it.createdAt != test.createdAt } else history
+        return (listOf(test) + rest).take(cap)
+    }
 
     private fun langRule() = "Write in the language of the notes; if that is unclear, in ${I18n.name()}."
 
@@ -99,11 +159,29 @@ object PracticeTestTool : NotebookTool {
         var count by remember { mutableStateOf(6f) }
         var level by remember { mutableStateOf("normal") }
         var test by remember { mutableStateOf(runCatching { AppJson.decodeFromString(Test.serializer(), host.storage.get("test")!!) }.getOrNull()) }
+        val historySer = kotlinx.serialization.builtins.ListSerializer(Test.serializer())
+        var history by remember {
+            mutableStateOf(
+                runCatching { AppJson.decodeFromString(historySer, host.storage.get("history")!!) }.getOrDefault(emptyList()),
+            )
+        }
         var busy by remember { mutableStateOf<String?>(null) }
         var error by remember { mutableStateOf<String?>(null) }
         var showAnswers by remember { mutableStateOf(false) }
         var job by remember { mutableStateOf<Job?>(null) }
-        fun save(t: Test?) { test = t; host.storage.set("test", t?.let { AppJson.encodeToString(Test.serializer(), it) }) }
+        fun save(t: Test?) {
+            test = t
+            host.storage.set("test", t?.let { AppJson.encodeToString(Test.serializer(), it) })
+            // Marked tests join the history so scores and weak spots survive the next test.
+            if (t?.results != null) {
+                history = addToHistory(history, t)
+                host.storage.set("history", AppJson.encodeToString(historySer, history))
+            }
+        }
+        fun loadPast(t: Test) {
+            test = t; showAnswers = false
+            host.storage.set("test", AppJson.encodeToString(Test.serializer(), t))
+        }
 
         fun generate() {
             error = null; busy = tr("Writing your test…")
@@ -138,13 +216,18 @@ object PracticeTestTool : NotebookTool {
                         append("\"answer\": the correct answer or a worked solution, \"points\": integer 1-5, \"kind\": \"short\"|\"choice\"|\"problem\"}]}.")
                     }
                     val r = jsonIn(host.ai().complete(VisionRequest("You write fair, clear school tests.", listOf(ChatMessage(true, prompt, images)))) {})
-                    val qs = r["questions"]!!.jsonArray.map { e ->
+                    val qs = normalizeQuestions(r["questions"]!!.jsonArray.map { e ->
                         val o = e.jsonObject
                         Q(o["q"]?.jsonPrimitive?.contentOrNull.orEmpty(), o["answer"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                             o["points"]?.jsonPrimitive?.intOrNull ?: 1, o["kind"]?.jsonPrimitive?.contentOrNull ?: "short")
-                    }.filter { it.q.isNotBlank() }
+                    })
                     if (qs.isEmpty()) throw IllegalStateException(tr("The AI did not return any questions. Try again."))
-                    save(Test(r["title"]?.jsonPrimitive?.contentOrNull ?: tr("Practice test"), subject, qs))
+                    save(
+                        Test(
+                            r["title"]?.jsonPrimitive?.contentOrNull ?: tr("Practice test"), subject, qs,
+                            createdAt = System.currentTimeMillis(), notebookTitle = host.notebookTitle, topic = topic,
+                        ),
+                    )
                     showAnswers = false
                 } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { error = e.message ?: e.toString() }
                 busy = null
@@ -179,11 +262,11 @@ object PracticeTestTool : NotebookTool {
                         "Reply with only JSON: {\"results\": [{\"n\": question number, \"points\": awarded, \"max\": maximum, \"feedback\": text}], " +
                         "\"summary\": two sentences on what to revise before the exam}.\n\nTest and answer key:\n$key"
                     val r = jsonIn(host.ai().complete(VisionRequest("You are a fair, encouraging teacher marking a test.", prompt, img)) {})
-                    val res = r["results"]!!.jsonArray.map { e ->
+                    val res = normalizeResults(t.questions, r["results"]!!.jsonArray.map { e ->
                         val o = e.jsonObject
                         Result(o["n"]?.jsonPrimitive?.intOrNull ?: 0, o["points"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull() ?: 0.0,
                             o["max"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull() ?: 0.0, o["feedback"]?.jsonPrimitive?.contentOrNull.orEmpty())
-                    }
+                    })
                     save(t.copy(results = res, summary = r["summary"]?.jsonPrimitive?.contentOrNull.orEmpty()))
                 } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { error = e.message ?: e.toString() }
                 busy = null
@@ -258,11 +341,39 @@ object PracticeTestTool : NotebookTool {
                             FilledTonalButton({ mark(t) }, enabled = busy == null) { Text(tr("Mark my answers")) }
                             TextButton({ showAnswers = !showAnswers }) { Text(if (showAnswers) tr("Hide answers") else tr("Show answers")) }
                         }
+                        val missed = missedQuestions(t)
+                        if (t.results != null && missed.isNotEmpty()) FilledTonalButton({
+                            save(
+                                Test(
+                                    tr("Retry: {0}", t.title), t.subject, missed,
+                                    createdAt = System.currentTimeMillis(),
+                                    notebookTitle = t.notebookTitle, topic = t.topic,
+                                ),
+                            )
+                            showAnswers = false
+                        }) { Text(tr("Retry missed questions")) }
                         if (t.results != null) TextButton({
                             host.insertText(tr("Score: {0} / {1}", fmt(t.results.sumOf { it.points }), fmt(t.results.sumOf { it.max })) + "\n" +
                                 t.results.joinToString("\n") { "${it.n}. ${fmt(it.points)}/${fmt(it.max)} – ${it.feedback}" } +
                                 if (t.summary.isNotBlank()) "\n" + t.summary else "")
                         }) { Text(tr("Write the marks on the page")) }
+                    }
+                }
+            }
+
+            if (history.isNotEmpty()) {
+                Text(tr("Past tests"), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                history.forEach { h ->
+                    val got = h.results?.sumOf { it.points } ?: 0.0
+                    val max = h.questions.sumOf { it.points }.toDouble()
+                    val date = if (h.createdAt > 0) {
+                        java.time.Instant.ofEpochMilli(h.createdAt).atZone(java.time.ZoneId.systemDefault()).toLocalDate().toString()
+                    } else ""
+                    TextButton({ loadPast(h) }) {
+                        Text(
+                            listOf(date, h.title, if (max > 0) "${(got / max * 100).toInt()}%" else "")
+                                .filter { it.isNotBlank() }.joinToString(" · "),
+                        )
                     }
                 }
             }
