@@ -62,6 +62,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     private val redo = HashMap<String, ArrayDeque<Page>>()
     private var saveJob: Job? = null
     private var dirty = false
+    private var saveRetries = 0
 
     fun open(id: String) {
         if (_ui.value.notebook?.id == id) return
@@ -539,10 +540,28 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun saveNow() {
         if (!dirty) return
         val nb = _ui.value.notebook ?: return
+        // Cleared up front so an edit landing during the save marks it dirty again;
+        // restored below if the save itself fails.
         dirty = false
-        withContext(NonCancellable) {
-            val saved = a.repo.save(nb)
-            _ui.update { s -> if (s.notebook?.id == saved.id) s.copy(notebook = s.notebook.copy(updatedAt = saved.updatedAt)) else s }
+        try {
+            withContext(NonCancellable) {
+                val saved = a.repo.save(nb)
+                _ui.update { s -> if (s.notebook?.id == saved.id) s.copy(notebook = s.notebook.copy(updatedAt = saved.updatedAt)) else s }
+            }
+            saveRetries = 0
+        } catch (e: Exception) {
+            // Keep the notebook marked dirty so leaving the editor (or the retry below)
+            // tries again instead of the edits being silently dropped. A few retries
+            // cover a transient failure; after that the next edit or exit retries.
+            dirty = true
+            if (saveRetries < 3) {
+                saveRetries++
+                saveJob?.cancel()
+                saveJob = viewModelScope.launch {
+                    delay(5_000)
+                    saveNow()
+                }
+            }
         }
     }
 
@@ -557,7 +576,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         if (dirty) {
             val nb = _ui.value.notebook
-            if (nb != null) kotlinx.coroutines.runBlocking { a.repo.save(nb) }
+            if (nb != null) runCatching { kotlinx.coroutines.runBlocking { a.repo.save(nb) } }
         }
         super.onCleared()
     }

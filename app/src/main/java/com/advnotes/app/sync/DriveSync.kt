@@ -11,6 +11,8 @@ import com.advnotes.app.ai.obj
 import com.advnotes.app.ai.str
 import com.advnotes.app.data.AppJson
 import com.advnotes.app.data.NotebookRepository
+import com.advnotes.app.data.isValidAssetName
+import com.advnotes.app.data.isValidNotebookId
 import com.advnotes.app.data.SettingsStore
 import com.advnotes.app.model.Notebook
 import com.advnotes.app.model.newId
@@ -113,7 +115,10 @@ class DriveSync(
     private suspend fun doSync(token: String): String {
         val folder = folderId(token)
         val all = listRemote(token, folder)
-        val remote = all.filter { it.asset == null }.associateBy { it.notebookId }
+        // If Drive somehow holds duplicates of a notebook, the newest is the one to sync
+        // with; the others are left alone rather than deleted behind the user's back.
+        val remote = all.filter { it.asset == null }
+            .groupBy { it.notebookId }.mapValues { (_, v) -> v.maxBy { it.updatedAt } }
         val remoteAssets = all.filter { it.asset != null }
         repo.refresh()
         var state = repo.syncState()
@@ -121,11 +126,19 @@ class DriveSync(
         val syncedAt = state.syncedAt.toMutableMap()
         var up = 0; var down = 0; var deleted = 0
 
-        // 1. local deletions -> delete on Drive
+        // 1. local deletions -> delete on Drive. A tombstone is only cleared once the
+        // remote copy is actually gone; otherwise the notebook would come back.
+        val remainingTombstones = mutableSetOf<String>()
         for (id in state.tombstones) {
-            remote[id]?.let { deleteRemote(token, it.fileId); deleted++ }
-            remoteAssets.filter { it.notebookId == id }.forEach { deleteRemote(token, it.fileId) }
-            remoteIds.remove(id); syncedAt.remove(id)
+            var gone = true
+            remote[id]?.let { if (deleteRemote(token, it.fileId)) deleted++ else gone = false }
+            remoteAssets.filter { it.notebookId == id }
+                .forEach { if (!deleteRemote(token, it.fileId)) gone = false }
+            if (gone) {
+                remoteIds.remove(id); syncedAt.remove(id)
+            } else {
+                remainingTombstones += id
+            }
         }
         val remoteLive = remote.filterKeys { it !in state.tombstones }
 
@@ -135,9 +148,10 @@ class DriveSync(
         for ((id, r) in remoteLive) {
             val local = locals[id]
             val lastSynced = syncedAt[id] ?: 0L
+            var ok = true
             when {
                 local == null -> {
-                    download(token, r.fileId)?.let { repo.save(it, touch = false); down++ }
+                    if (downloadAndSave(token, r)) down++ else ok = false
                 }
                 r.updatedAt > local.updatedAt -> {
                     if (local.updatedAt > lastSynced && lastSynced != 0L) {
@@ -146,12 +160,25 @@ class DriveSync(
                             repo.save(nb.copy(id = newId(), title = nb.title + tr(" (conflict copy)")), touch = false)
                         }
                     }
-                    download(token, r.fileId)?.let { repo.save(it, touch = false); down++ }
+                    if (downloadAndSave(token, r)) down++ else ok = false
                 }
-                local.updatedAt > r.updatedAt -> { upload(token, folder, id, r.fileId); up++ }
+                local.updatedAt > r.updatedAt -> {
+                    if (r.updatedAt > lastSynced && lastSynced != 0L) {
+                        // Edited on both devices and this one is newer: keep the remote
+                        // edits as a separate copy instead of silently overwriting them.
+                        download(token, r.fileId)?.takeIf { it.id == id }?.let { nb ->
+                            repo.save(nb.copy(id = newId(), title = nb.title + tr(" (conflict copy)")), touch = false)
+                        }
+                    }
+                    upload(token, folder, id, r.fileId); up++
+                }
             }
             remoteIds[id] = r.fileId
-            syncedAt[id] = maxOf(r.updatedAt, repo.summaries.value.firstOrNull { it.id == id }?.updatedAt ?: 0L)
+            // A download that could not be read or did not match its metadata must not
+            // count as synced, or the good remote copy would never be fetched again.
+            if (ok) {
+                syncedAt[id] = maxOf(r.updatedAt, repo.summaries.value.firstOrNull { it.id == id }?.updatedAt ?: 0L)
+            }
         }
 
         // 3. local notebooks not on Drive
@@ -169,7 +196,7 @@ class DriveSync(
             }
         }
 
-        state = state.copy(remoteIds = remoteIds, syncedAt = syncedAt, tombstones = emptySet(), lastSync = System.currentTimeMillis())
+        state = state.copy(remoteIds = remoteIds, syncedAt = syncedAt, tombstones = remainingTombstones, lastSync = System.currentTimeMillis())
         repo.updateSyncState { state }
         syncAssets(token, folder, remoteAssets.filter { it.notebookId !in state.tombstones })
         return buildList {
@@ -225,7 +252,10 @@ class DriveSync(
                 val fo = f.obj() ?: return@forEach
                 val props = fo["appProperties"].obj() ?: return@forEach
                 val nid = props?.get("notebookId").str() ?: return@forEach
+                // Drive metadata is external input: never let it name a local path.
+                if (!isValidNotebookId(nid)) return@forEach
                 val asset = if (props["kind"].str() == "asset") props["asset"].str() else null
+                if (asset != null && !isValidAssetName(asset)) return@forEach
                 out += Remote(fo["id"].str()!!, nid, props["updatedAt"].str()?.toLongOrNull() ?: 0L, asset)
             }
             pageToken = o["nextPageToken"].str()
@@ -236,6 +266,13 @@ class DriveSync(
     private suspend fun download(token: String, fileId: String): Notebook? {
         val body = call(token, Request.Builder().url("$API/files/$fileId?alt=media"))
         return runCatching { AppJson.decodeFromString(Notebook.serializer(), body) }.getOrNull()
+    }
+
+    /** Downloads and stores a notebook only if its contents match its Drive metadata. */
+    private suspend fun downloadAndSave(token: String, r: Remote): Boolean {
+        val nb = download(token, r.fileId) ?: return false
+        if (nb.id != r.notebookId) return false
+        return runCatching { repo.save(nb, touch = false) }.isSuccess
     }
 
     private suspend fun upload(token: String, folder: String, id: String, existing: String?): String {
@@ -253,7 +290,7 @@ class DriveSync(
         }
         val multipart = MultipartBody.Builder().setType("multipart/related".toMediaType())
             .addPart(meta.toString().toRequestBody(JSON))
-            .addPart(file.readBytes().toRequestBody(JSON))
+            .addPart(file.asRequestBody(JSON))
             .build()
         val b = if (existing == null) Request.Builder().url("$UPLOAD/files?uploadType=multipart&fields=id").post(multipart)
         else Request.Builder().url("$UPLOAD/files/$existing?uploadType=multipart&fields=id").patch(multipart)
@@ -308,7 +345,6 @@ class DriveSync(
         }
     }
 
-    private suspend fun deleteRemote(token: String, fileId: String) {
-        runCatching { call(token, Request.Builder().url("$API/files/$fileId").delete()) }
-    }
+    private suspend fun deleteRemote(token: String, fileId: String): Boolean =
+        runCatching { call(token, Request.Builder().url("$API/files/$fileId").delete()) }.isSuccess
 }

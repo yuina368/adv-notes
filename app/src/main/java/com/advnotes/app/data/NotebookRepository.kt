@@ -17,10 +17,29 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.encodeToStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
 
 private const val NO_PAGES = "\"pages\":[]"
+
+private val NOTEBOOK_ID = Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+
+/**
+ * Notebook ids and asset names come back from Drive sync and imported files, so they are
+ * external input: anything that could escape the notebooks/assets folders is rejected.
+ * Ids the app generates are UUIDs; asset names are generated single file names.
+ */
+internal fun isValidNotebookId(id: String): Boolean = NOTEBOOK_ID.matches(id)
+
+internal fun isValidAssetName(name: String): Boolean =
+    name.isNotEmpty() && name.length <= 255 && name != "." && name != ".." &&
+        name.none { it == '/' || it == '\\' || it == '\u0000' }
 
 val AppJson = Json {
     ignoreUnknownKeys = true
@@ -42,7 +61,10 @@ data class SyncState(
 
 /**
  * Stores each notebook as one JSON file in app-private storage. Writes are atomic
- * (write to temp file, then rename) so a crash never leaves a half-written notebook.
+ * (write to temp file, fsync, then rename) so a crash never leaves a half-written
+ * notebook, and the previous generation is kept as `<id>.json.bak`: if the main file
+ * is ever unreadable, the backup is restored and the damaged file is quarantined as
+ * `<id>.json.corrupt-<time>` instead of the notebook silently disappearing.
  */
 class NotebookRepository(context: Context) {
     private val dir = File(context.filesDir, "notebooks").apply { mkdirs() }
@@ -52,10 +74,61 @@ class NotebookRepository(context: Context) {
     private val _summaries = MutableStateFlow<List<NotebookSummary>>(emptyList())
     val summaries: StateFlow<List<NotebookSummary>> = _summaries
 
-    private fun file(id: String) = File(dir, "$id.json")
+    private fun file(id: String): File {
+        require(isValidNotebookId(id)) { "Invalid notebook id" }
+        return File(dir, "$id.json")
+    }
+
+    private fun backupFile(id: String) = File(dir, "$id.json.bak")
 
     /** The notebook's file, for uploading it as it is. */
-    fun notebookFile(id: String): File? = file(id).takeIf { it.exists() }
+    fun notebookFile(id: String): File? =
+        if (!isValidNotebookId(id)) null else file(id).takeIf { it.exists() }
+
+    /** Rejects notebooks whose id or asset names could escape app-private storage. */
+    private fun validate(nb: Notebook, expectedId: String? = null) {
+        require(isValidNotebookId(nb.id)) { "Invalid notebook id" }
+        require(expectedId == null || nb.id == expectedId) { "Notebook id mismatch" }
+        require(nb.assetNames().all(::isValidAssetName)) { "Invalid asset name" }
+    }
+
+    /** Moves [tmp] over [dest] atomically where the filesystem allows it; throws on failure. */
+    private fun moveReplacing(tmp: File, dest: File) {
+        try {
+            Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } catch (e: AtomicMoveNotSupportedException) {
+            Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+        // Best effort: make the rename itself durable. Not every filesystem lets a
+        // directory be opened this way, and the file contents are already fsynced.
+        runCatching { FileOutputStream(dest.parentFile).use { it.fd.sync() } }
+    }
+
+    /** Writes via a temp file in the same folder, then renames over [dest]. */
+    private fun writeAtomically(dest: File, write: (File) -> Unit) {
+        val tmp = File(dest.path + ".tmp")
+        try {
+            write(tmp)
+            moveReplacing(tmp, dest)
+        } catch (e: Exception) {
+            tmp.delete()
+            throw e
+        }
+    }
+
+    private fun writeTextAtomically(dest: File, text: String) = writeAtomically(dest) { tmp ->
+        withSyncedStream(tmp) { it.write(text.toByteArray()) }
+    }
+
+    /** Opens [f] for writing and fsyncs before closing, so a rename never exposes a torn file. */
+    private fun withSyncedStream(f: File, block: (OutputStream) -> Unit) {
+        FileOutputStream(f).use { fos ->
+            val out = BufferedOutputStream(fos, 1 shl 16)
+            block(out)
+            out.flush()
+            fos.fd.sync()
+        }
+    }
 
     /**
      * What the library and sync need to know about a notebook file, kept until the file changes.
@@ -82,11 +155,7 @@ class NotebookRepository(context: Context) {
 
     @Synchronized
     private fun persistIndex() {
-        runCatching {
-            val tmp = File(indexFile.path + ".tmp")
-            tmp.writeText(AppJson.encodeToString(indexSer, infos.values.toList()))
-            if (!tmp.renameTo(indexFile)) { indexFile.delete(); tmp.renameTo(indexFile) }
-        }
+        runCatching { writeTextAtomically(indexFile, AppJson.encodeToString(indexSer, infos.values.toList())) }
     }
 
     private fun remember(f: File, nb: Notebook): Info =
@@ -94,15 +163,50 @@ class NotebookRepository(context: Context) {
 
     private fun info(f: File): Info? {
         infos[f.name]?.let { if (it.modified == f.lastModified() && it.length == f.length()) return it }
-        val nb = runCatching { read(f) }.getOrNull() ?: return null
-        return remember(f, nb)
+        val id = f.name.removeSuffix(".json")
+        if (!isValidNotebookId(id)) return null
+        val nb = loadFromDisk(id)
+        if (nb == null) { infos.remove(f.name); return null }
+        return remember(file(id), nb)
+    }
+
+    /**
+     * Reads a notebook from disk, restoring the previous generation if the main file is
+     * damaged. A damaged file is quarantined (never deleted) so nothing is silently lost.
+     */
+    private fun loadFromDisk(id: String): Notebook? {
+        val main = file(id)
+        if (main.exists()) {
+            runCatching { read(main).also { validate(it, id) } }.getOrNull()?.let { return it }
+        }
+        val bak = backupFile(id)
+        val recovered = if (bak.exists()) {
+            runCatching { read(bak).also { validate(it, id) } }.getOrNull()
+        } else null
+        if (main.exists()) {
+            val quarantine = File(dir, "$id.json.corrupt-${System.currentTimeMillis()}")
+            runCatching { moveReplacing(main, quarantine) }
+        }
+        if (recovered != null) {
+            // Put the good generation back as the main file; keep the backup as it is.
+            runCatching {
+                writeAtomically(main) { tmp ->
+                    withSyncedStream(tmp) { out -> bak.inputStream().use { it.copyTo(out) } }
+                }
+            }
+        }
+        return recovered
     }
 
     /** Names of the imported files, pictures and recordings a notebook uses. */
-    suspend fun assetsOf(id: String): List<String> = withContext(Dispatchers.IO) { info(file(id))?.assets.orEmpty() }
+    suspend fun assetsOf(id: String): List<String> = withContext(Dispatchers.IO) {
+        if (!isValidNotebookId(id)) emptyList() else info(file(id))?.assets.orEmpty()
+    }
 
     /** Summary of one notebook (cheap: cached until its file changes). */
-    suspend fun summaryOf(id: String): NotebookSummary? = withContext(Dispatchers.IO) { file(id).takeIf { it.exists() }?.let { info(it)?.summary } }
+    suspend fun summaryOf(id: String): NotebookSummary? = withContext(Dispatchers.IO) {
+        if (!isValidNotebookId(id)) null else file(id).takeIf { it.exists() }?.let { info(it)?.summary }
+    }
 
     // Notebooks are streamed to and from their files: building the whole JSON as one string first
     // took several times the notebook's size in memory on every save.
@@ -110,7 +214,8 @@ class NotebookRepository(context: Context) {
     private fun read(f: File): Notebook = f.inputStream().buffered(1 shl 16).use { AppJson.decodeFromStream(Notebook.serializer(), it) }
 
     @OptIn(ExperimentalSerializationApi::class)
-    private fun writeWhole(f: File, nb: Notebook) = f.outputStream().buffered(1 shl 16).use { AppJson.encodeToStream(Notebook.serializer(), nb, it) }
+    private fun writeWhole(f: File, nb: Notebook) =
+        withSyncedStream(f) { AppJson.encodeToStream(Notebook.serializer(), nb, it) }
 
     /**
      * The JSON of each page of the notebook saved last, kept while the page is unchanged (pages are
@@ -130,7 +235,7 @@ class NotebookRepository(context: Context) {
         if (at < 0 || head.indexOf(NO_PAGES, at + 1) >= 0) { writeWhole(f, nb); return }
         if (pageJsonFor != nb.id) { pageJson.clear(); pageJsonFor = nb.id }
         val split = at + NO_PAGES.length - 1   // just before the "]"
-        f.outputStream().buffered(1 shl 16).use { out ->
+        withSyncedStream(f) { out ->
             out.write(head.substring(0, split).toByteArray())
             nb.pages.forEachIndexed { i, p ->
                 if (i > 0) out.write(','.code)
@@ -145,10 +250,22 @@ class NotebookRepository(context: Context) {
     private val assetRoot = File(context.filesDir, "assets").apply { mkdirs() }
 
     /** Folder holding a notebook's imported files (PDFs, images) and audio recordings. */
-    fun assetDir(notebookId: String) = File(assetRoot, notebookId)
-    fun assetFile(notebookId: String, name: String) = File(assetDir(notebookId), name)
+    fun assetDir(notebookId: String): File {
+        require(isValidNotebookId(notebookId)) { "Invalid notebook id" }
+        return File(assetRoot, notebookId)
+    }
+
+    fun assetFile(notebookId: String, name: String): File {
+        require(isValidAssetName(name)) { "Invalid asset name" }
+        return File(assetDir(notebookId), name)
+    }
 
     suspend fun refresh() = withContext(Dispatchers.IO) {
+        // Temp files from a save interrupted by a crash; only old ones, a save in
+        // progress right now owns its temp file.
+        val staleBefore = System.currentTimeMillis() - 60 * 60 * 1000
+        dir.listFiles { f -> f.name.endsWith(".json.tmp") && f.lastModified() < staleBefore }
+            .orEmpty().forEach { it.delete() }
         val files = dir.listFiles { f -> f.name.endsWith(".json") }.orEmpty()
         val before = infos.values.toSet()
         infos.keys.retainAll(files.map { it.name }.toSet())
@@ -158,29 +275,56 @@ class NotebookRepository(context: Context) {
     }
 
     suspend fun load(id: String): Notebook? = withContext(Dispatchers.IO) {
-        val f = file(id)
-        if (!f.exists()) null else runCatching { read(f) }.getOrNull()
+        if (!isValidNotebookId(id)) null else loadFromDisk(id)
     }
 
     suspend fun loadAll(): List<Notebook> = withContext(Dispatchers.IO) {
         dir.listFiles { f -> f.name.endsWith(".json") }.orEmpty().mapNotNull { f ->
-            runCatching { read(f) }.getOrNull()
+            val id = f.name.removeSuffix(".json")
+            if (!isValidNotebookId(id)) null else loadFromDisk(id)
         }
     }
 
     suspend fun save(nb: Notebook, touch: Boolean = true): Notebook = withContext(Dispatchers.IO) {
+        validate(nb)
         mutex.withLock {
             val toSave = if (touch) nb.copy(updatedAt = System.currentTimeMillis()) else nb
+            val dest = file(nb.id)
             val tmp = File(dir, "${nb.id}.json.tmp")
-            write(tmp, toSave)
-            if (!tmp.renameTo(file(nb.id))) {
-                file(nb.id).delete(); tmp.renameTo(file(nb.id))
+            try {
+                write(tmp, toSave)
+                rotateBackup(nb.id)
+                moveReplacing(tmp, dest)
+            } catch (e: Exception) {
+                tmp.delete()
+                throw e
             }
-            val s = remember(file(nb.id), toSave).summary
+            val s = remember(dest, toSave).summary
             persistIndex()
             _summaries.value = (_summaries.value.filter { it.id != nb.id } + s).sortedByDescending { it.updatedAt }
             toSave
         }
+    }
+
+    /**
+     * Keeps the current main file as the one-generation backup before it is replaced.
+     * Best effort: failing to rotate (e.g. disk full) must not block saving the new
+     * generation, which is the more important copy.
+     */
+    private fun rotateBackup(id: String) {
+        val main = file(id)
+        if (!main.exists()) return
+        val bak = backupFile(id)
+        val bakTmp = File(bak.path + ".tmp")
+        runCatching {
+            bakTmp.delete()
+            val linked = runCatching { android.system.Os.link(main.path, bakTmp.path) }.isSuccess && bakTmp.exists()
+            if (!linked) {
+                bakTmp.delete()
+                withSyncedStream(bakTmp) { out -> main.inputStream().use { it.copyTo(out) } }
+            }
+            moveReplacing(bakTmp, bak)
+        }.onFailure { bakTmp.delete() }
     }
 
     /** Moves a notebook to the trash (it syncs like any edit, so other devices trash it too). */
@@ -198,8 +342,10 @@ class NotebookRepository(context: Context) {
     suspend fun emptyTrash() { _summaries.value.filter { it.trashedAt != null }.forEach { delete(it.id) } }
 
     suspend fun delete(id: String) = withContext(Dispatchers.IO) {
+        if (!isValidNotebookId(id)) return@withContext
         mutex.withLock {
-            file(id).delete()
+            // Main file, backup, temp and any quarantined copies of this notebook.
+            dir.listFiles { f -> f.name.startsWith("$id.json") }.orEmpty().forEach { it.delete() }
             assetDir(id).deleteRecursively()
             _summaries.value = _summaries.value.filter { it.id != id }
             infos.remove(file(id).name); persistIndex()
@@ -211,8 +357,10 @@ class NotebookRepository(context: Context) {
 
     /** Delete without leaving a tombstone (used when the deletion came from Drive). */
     suspend fun deleteLocalOnly(id: String) = withContext(Dispatchers.IO) {
+        if (!isValidNotebookId(id)) return@withContext
         mutex.withLock {
-            file(id).delete()
+            // Main file, backup, temp and any quarantined copies of this notebook.
+            dir.listFiles { f -> f.name.startsWith("$id.json") }.orEmpty().forEach { it.delete() }
             assetDir(id).deleteRecursively()
             _summaries.value = _summaries.value.filter { it.id != id }
             infos.remove(file(id).name); persistIndex()
@@ -228,7 +376,7 @@ class NotebookRepository(context: Context) {
         mutex.withLock {
             val cur = if (!syncFile.exists()) SyncState()
             else runCatching { AppJson.decodeFromString<SyncState>(syncFile.readText()) }.getOrDefault(SyncState())
-            syncFile.writeText(AppJson.encodeToString(SyncState.serializer(), block(cur)))
+            writeTextAtomically(syncFile, AppJson.encodeToString(SyncState.serializer(), block(cur)))
         }
     }
 }
