@@ -1,0 +1,3 @@
+<resources>
+    <string name="widget_timetable_desc">時間割ツールの情報をもとに、現在の授業、チャイムまでの残り時間、次の試験を表示します。</string>
+</resources>

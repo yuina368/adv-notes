@@ -110,7 +110,7 @@ Settings → Appearance: light, dark or system theme; your wallpaper colours, a 
 
 ## Languages
 
-English and Brazilian Portuguese (machine-translated). Pick one under **Settings → Language**; it follows the phone's language by default. Adding a language is a single JSON file, see [docs/TRANSLATING.md](docs/TRANSLATING.md).
+English, Brazilian Portuguese, Filipino, Polish and Japanese (the translations are machine-translated; corrections welcome). Pick one under **Settings → Language**; it follows the phone's language by default. Adding a language is a single JSON file, see [docs/TRANSLATING.md](docs/TRANSLATING.md).
 
 ## Building
 
