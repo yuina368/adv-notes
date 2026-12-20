@@ -71,8 +71,8 @@ object AiClients {
     }
 
     /** Lists models from the provider's models endpoint, where one exists. */
-    suspend fun listModels(p: ProviderType, s: SettingsStore): List<ModelInfo> {
-        ModelCache.get(p, s)?.let { return it }
+    suspend fun listModels(p: ProviderType, s: SettingsStore, force: Boolean = false): List<ModelInfo> {
+        if (!force) ModelCache.get(p, s)?.let { return it }
         val key = s.apiKey(p)
         val req = when (p) {
             ProviderType.OPENAI -> Request.Builder().url("https://api.openai.com/v1/models").header("Authorization", "Bearer $key")
@@ -87,8 +87,13 @@ object AiClients {
                     .header("anthropic-version", if (p == ProviderType.ANTHROPIC) AnthropicClient.VERSION else AnthropicClient.COMPAT_VERSION)
                     .apply { if (p == ProviderType.CUSTOM_ANTHROPIC && key.isNotBlank()) header("Authorization", "Bearer $key") }
             }
-            ProviderType.CHATGPT -> return ChatGptCodexClient.listModels(com.advnotes.app.AdvNotesApp.instance.chatGpt)
-                .also { ModelCache.put(p, s, it) }
+            ProviderType.CHATGPT -> {
+                val auth = com.advnotes.app.AdvNotesApp.instance.chatGpt
+                // Signed out this is only the bundled fallback catalog; caching it would keep
+                // showing that stale list for 30 minutes after the user signs in.
+                return ChatGptCodexClient.listModels(auth)
+                    .also { if (auth.isSignedIn()) ModelCache.put(p, s, it) }
+            }
             ProviderType.CLAUDE_CODE -> return ClaudeCodeClient.KNOWN_MODELS.map { ModelInfo(it, it, vision = true) }
             ProviderType.LOCAL -> return emptyList()
         }.build()
@@ -169,7 +174,14 @@ data class ModelInfo(
 /** Model lists change rarely; keep them for 30 minutes per provider/key/base URL. */
 private object ModelCache {
     private val cache = HashMap<String, Pair<Long, List<ModelInfo>>>()
-    private fun key(p: ProviderType, s: SettingsStore) = "${p.name}|${s.baseUrl(p)}|${s.apiKey(p).hashCode()}"
+    private fun key(p: ProviderType, s: SettingsStore): String {
+        // The ChatGPT catalog depends on who is signed in, so the account is part of the key:
+        // signing in (or switching accounts) must not serve the previous list from cache.
+        val account = if (p == ProviderType.CHATGPT) {
+            com.advnotes.app.AdvNotesApp.instance.chatGpt.let { it.accountId() ?: it.email() ?: "signed-out" }
+        } else ""
+        return "${p.name}|${s.baseUrl(p)}|${s.apiKey(p).hashCode()}|$account"
+    }
     @Synchronized fun get(p: ProviderType, s: SettingsStore) = cache[key(p, s)]?.takeIf { System.currentTimeMillis() - it.first < 30 * 60_000 }?.second
     @Synchronized fun put(p: ProviderType, s: SettingsStore, l: List<ModelInfo>) { cache[key(p, s)] = System.currentTimeMillis() to l }
 }
@@ -453,20 +465,33 @@ class AnthropicClient(
  */
 class ChatGptCodexClient(private val auth: ChatGptAuth, private val model: String) : AiClient {
     companion object {
-        /** Fallback when the model list can't be fetched (the Codex CLI's bundled catalog). */
+        /**
+         * Fallback when the model list can't be fetched (the Codex CLI 0.179 bundled catalog,
+         * visible models only, newest first). Keep in step with `codex debug models`:
+         * gpt-5.5 is gone and gpt-5.6-sol/terra retire on 2026-12-23, so none of them belong here.
+         */
         val KNOWN_MODELS = listOf(
-            "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol",
-            "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5",
+            "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol",
+            "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna",
         )
-        const val DEFAULT_MODEL = "gpt-5.5"
-        /** Models the Codex backend no longer serves; a saved choice of one falls back to [DEFAULT_MODEL]. */
-        private val RETIRED = setOf("gpt-5", "gpt-5-codex", "gpt-5.1", "gpt-5.1-codex", "gpt-5-codex-mini", "gpt-5.1-codex-mini", "gpt-5.1-codex-max")
+        const val DEFAULT_MODEL = "gpt-6.2-sol"
+        /** Models the Codex backend no longer serves, mapped to their replacement. */
+        private val MIGRATIONS = mapOf(
+            "gpt-5" to DEFAULT_MODEL, "gpt-5-codex" to DEFAULT_MODEL, "gpt-5.1" to DEFAULT_MODEL,
+            "gpt-5.1-codex" to DEFAULT_MODEL, "gpt-5-codex-mini" to DEFAULT_MODEL,
+            "gpt-5.1-codex-mini" to DEFAULT_MODEL, "gpt-5.1-codex-max" to DEFAULT_MODEL,
+            "gpt-5.5" to DEFAULT_MODEL,
+            "gpt-5.6-sol" to "gpt-6.2-sol", "gpt-5.6-terra" to "gpt-6.1-terra",
+        )
         private const val URL = "https://chatgpt.com/backend-api/codex/responses"
         private const val MODELS_URL = "https://chatgpt.com/backend-api/codex/models"
         /** Sent as client_version: the backend only lists models this Codex CLI version supports. */
-        private const val CLIENT_VERSION = "0.177.1"
+        private const val CLIENT_VERSION = "0.179.0"
 
-        fun effectiveModel(model: String): String = model.trim().takeUnless { it.isBlank() || it in RETIRED } ?: DEFAULT_MODEL
+        fun effectiveModel(model: String): String {
+            val m = model.trim()
+            return MIGRATIONS[m] ?: m.ifBlank { DEFAULT_MODEL }
+        }
 
         /**
          * The models this ChatGPT account can use, from the same catalog endpoint the Codex CLI reads
@@ -487,6 +512,7 @@ class ChatGptCodexClient(private val auth: ChatGptAuth, private val model: Strin
                     val arr = Http.json.parseToJsonElement(body).jsonObject["models"]?.jsonArray ?: JsonArray(emptyList())
                     arr.mapNotNull { it.obj() }
                         .filter { (it["visibility"].str() ?: "list") == "list" }
+                        .filter { it["slug"].str() !in MIGRATIONS }
                         .sortedBy { it["priority"].str()?.toIntOrNull() ?: Int.MAX_VALUE }
                         .mapNotNull { o ->
                             val id = o["slug"].str() ?: return@mapNotNull null

@@ -69,7 +69,14 @@ private enum class ModelSort(private val en: String) { NEWEST("Newest"), CHEAPES
 @Composable
 fun ModelPicker(p: ProviderType, st: SettingsStore) {
     val scope = rememberCoroutineScope()
-    var model by remember { mutableStateOf(st.model(p)) }
+    // A saved ChatGPT model the backend has retired is shown (and stored) as its replacement.
+    var model by remember {
+        mutableStateOf(
+            if (p == ProviderType.CHATGPT) com.advnotes.app.ai.ChatGptCodexClient.effectiveModel(st.model(p))
+            else st.model(p)
+        )
+    }
+    LaunchedEffect(p) { if (model != st.model(p)) st.setModel(p, model) }
     var models by remember { mutableStateOf<List<ModelInfo>?>(null) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -82,11 +89,11 @@ fun ModelPicker(p: ProviderType, st: SettingsStore) {
         ProviderType.LOCAL -> false
     }
     val canList = canList()
-    fun load() {
+    fun load(force: Boolean = false) {
         if (!canList()) return
         loading = true; error = null
         scope.launch {
-            try { models = AiClients.listModels(p, st) } catch (e: Exception) { error = e.message }
+            try { models = AiClients.listModels(p, st, force) } catch (e: Exception) { error = e.message }
             loading = false
         }
     }
@@ -96,7 +103,8 @@ fun ModelPicker(p: ProviderType, st: SettingsStore) {
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHighest,
-        modifier = Modifier.fillMaxWidth().clickable { open = true; if (models == null && !loading) load() },
+        // Reload on open too: signing in changes which models the account can use.
+        modifier = Modifier.fillMaxWidth().clickable { open = true; if (!loading) load() },
     ) {
         Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -123,7 +131,7 @@ fun ModelPicker(p: ProviderType, st: SettingsStore) {
 
     if (open) ModelDialog(
         provider = p, models = models, loading = loading, current = model,
-        onReload = { load() },
+        onReload = { load(force = true) },
         onPick = { id -> model = id; st.setModel(p, id); open = false },
         onDismiss = { open = false },
     )
@@ -165,7 +173,9 @@ private fun ModelDialog(
             .filter { !freeOnly || it.free }
             .let { l ->
                 when (sort) {
-                    ModelSort.NEWEST -> if (l.any { it.created > 0 }) l.sortedByDescending { it.created } else l.sortedBy { it.id }
+                    // No timestamps: the provider's own order is newest-first (the Codex catalog
+                    // is priority-ordered). Sorting by id here put the oldest models on top.
+                    ModelSort.NEWEST -> if (l.any { it.created > 0 }) l.sortedByDescending { it.created } else l
                     ModelSort.CHEAPEST -> l.sortedBy { (it.inputPerM ?: Double.MAX_VALUE) + (it.outputPerM ?: 0.0) }
                     ModelSort.NAME -> l.sortedBy { it.name.lowercase() }
                 }

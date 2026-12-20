@@ -40,7 +40,7 @@ enum class ProviderType(val label: String, val needsKey: Boolean, val needsBaseU
     val defaultModel: String
         get() = when (this) {
             OPENAI -> "gpt-5"
-            CHATGPT -> "gpt-5.5"
+            CHATGPT -> "gpt-6.2-sol" // keep in step with ChatGptCodexClient.DEFAULT_MODEL
             CLAUDE_CODE -> "claude-opus-5-5"
             ANTHROPIC -> "claude-opus-5-5"
             OPENROUTER -> "openai/gpt-5"

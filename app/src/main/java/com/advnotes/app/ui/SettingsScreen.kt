@@ -401,6 +401,11 @@ private fun ProviderConfig(p: ProviderType) {
     }
 }
 
+private fun copyToClipboard(context: android.content.Context, text: String) {
+    val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+    cm?.setPrimaryClip(android.content.ClipData.newPlainText("Adv Notes", text))
+}
+
 @Composable
 private fun ChatGptConfig() {
     val app = AdvNotesApp.instance
@@ -409,6 +414,7 @@ private fun ChatGptConfig() {
     val scope = rememberCoroutineScope()
     var signedIn by remember { mutableStateOf(auth.isSignedIn()) }
     var waiting by remember { mutableStateOf<Job?>(null) }
+    var deviceCode by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var pasted by remember { mutableStateOf("") }
 
@@ -416,6 +422,22 @@ private fun ChatGptConfig() {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(tr("Signed in") + (auth.email()?.let { " as $it" } ?: ""), Modifier.weight(1f))
             TextButton(onClick = { auth.signOut(); signedIn = false }) { Text(tr("Sign out")) }
+        }
+    } else if (waiting != null && deviceCode != null) {
+        // The code rides in the sign-in URL, so normally there is nothing to type. It is shown
+        // (and copied) only as a fallback if the page asks for it anyway.
+        Text(tr("Approve the sign-in on the page that opened, then come back here. The code is already filled in; if the page asks for it, paste this:"))
+        Text(
+            deviceCode!!,
+            style = MaterialTheme.typography.headlineMedium.copy(
+                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+            ),
+        )
+        LinearProgressIndicator(Modifier.fillMaxWidth())
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { copyToClipboard(ctx, deviceCode!!) }) { Text(tr("Copy code")) }
+            OutlinedButton(onClick = { waiting?.cancel(); waiting = null; deviceCode = null }) { Text(tr("Cancel")) }
         }
     } else if (waiting != null) {
         Text(tr("Finish signing in in your browser…"))
@@ -435,6 +457,9 @@ private fun ChatGptConfig() {
             OutlinedButton(onClick = { auth.cancel(); waiting?.cancel(); waiting = null }) { Text(tr("Cancel")) }
         }
     } else {
+        // Browser (SSO) sign-in first: the tab shares the browser's ChatGPT session, so an
+        // already-signed-in account just approves and is redirected back automatically.
+        // The device code stays as the fallback for when the redirect can't reach the app.
         Button(onClick = {
             error = null
             waiting = scope.launch {
@@ -442,6 +467,14 @@ private fun ChatGptConfig() {
                 waiting = null
             }
         }) { Text(tr("Sign in with ChatGPT")) }
+        TextButton(onClick = {
+            error = null
+            waiting = scope.launch {
+                try { auth.signInDevice(ctx) { deviceCode = it; copyToClipboard(ctx, it) }; signedIn = true }
+                catch (e: Exception) { if (e !is kotlinx.coroutines.CancellationException) error = e.message }
+                waiting = null; deviceCode = null
+            }
+        }) { Text(tr("Sign in with a code instead")) }
     }
     error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
 }
